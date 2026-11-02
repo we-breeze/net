@@ -17,7 +17,7 @@ use tokio::{
     io::{AsyncReadExt, AsyncWrite, AsyncWriteExt},
     net::{TcpStream, tcp::ReadHalf},
     runtime::Handle,
-    sync::mpsc,
+    sync::{mpsc, watch},
     time::{self, Instant, MissedTickBehavior},
 };
 
@@ -153,7 +153,7 @@ pub struct Node<P: SessionProtocol> {
 }
 
 struct NodeInner<P: SessionProtocol> {
-    requests: mpsc::Sender<Envelope<P::Request>>,
+    requests: mpsc::Sender<Envelope<P>>,
     shared: Arc<Shared<P>>,
     endpoint: std::net::SocketAddr,
 }
@@ -164,6 +164,24 @@ struct Shared<P: SessionProtocol> {
     connection_generation: AtomicU64,
     successful_connections: AtomicU64,
     disconnects: AtomicU64,
+    shutdown: watch::Sender<bool>,
+    finished: watch::Sender<bool>,
+}
+
+impl<P: SessionProtocol> Drop for NodeInner<P> {
+    fn drop(&mut self) {
+        self.shared.shutdown.send_replace(true);
+    }
+}
+
+struct DriverCompletion<P: SessionProtocol>(Arc<Shared<P>>);
+
+impl<P: SessionProtocol> Drop for DriverCompletion<P> {
+    fn drop(&mut self) {
+        self.0.connected.store(false, Ordering::Release);
+        self.0.shutdown.send_replace(true);
+        self.0.finished.send_replace(true);
+    }
 }
 
 impl<P: SessionProtocol> Clone for Node<P> {
@@ -204,6 +222,8 @@ impl<P: SessionProtocol> Node<P> {
             connection_generation: AtomicU64::new(0),
             successful_connections: AtomicU64::new(0),
             disconnects: AtomicU64::new(0),
+            shutdown: watch::channel(false).0,
+            finished: watch::channel(false).0,
         });
         let (requests, request_rx) = mpsc::channel(MAX_IN_FLIGHT);
         let driver = ConnectionDriver::new(
@@ -214,7 +234,11 @@ impl<P: SessionProtocol> Node<P> {
             shared.clone(),
             observer,
         );
-        runtime.spawn(driver.run());
+        let completion = DriverCompletion(shared.clone());
+        runtime.spawn(async move {
+            let _completion = completion;
+            driver.run().await;
+        });
 
         Ok(Self {
             inner: Arc::new(NodeInner {
@@ -273,6 +297,9 @@ impl<P: SessionProtocol> Node<P> {
     where
         F: FnOnce() -> P::Request,
     {
+        if *self.inner.shared.shutdown.borrow() {
+            return Err(SessionError::Closed);
+        }
         if !self.inner.shared.connected.load(Ordering::Acquire) {
             return Err(SessionError::Unavailable);
         }
@@ -299,6 +326,9 @@ impl<P: SessionProtocol> Node<P> {
         // Close the race with a disconnect between the first availability
         // check and queue reservation. In particular, do not serialize a
         // request for a connection generation that can no longer send it.
+        if *self.inner.shared.shutdown.borrow() {
+            return Err(SessionError::Closed);
+        }
         if !self.inner.shared.connected.load(Ordering::Acquire)
             || self
                 .inner
@@ -314,6 +344,9 @@ impl<P: SessionProtocol> Node<P> {
 
         // Reservation and request construction are lock-free, but a disconnect
         // may still win between them. Never publish that frame to a new stream.
+        if *self.inner.shared.shutdown.borrow() {
+            return Err(SessionError::Closed);
+        }
         if !self.inner.shared.connected.load(Ordering::Acquire)
             || self
                 .inner
@@ -328,11 +361,38 @@ impl<P: SessionProtocol> Node<P> {
         let envelope = Envelope {
             token,
             connection_generation,
-            request,
+            request: Some(request),
             capture_timing,
+            cancellation: Some(self.inner.shared.completions.clone()),
         };
-        permit.send(envelope);
+        self.publish(permit, envelope);
         Ok(future.publish())
+    }
+
+    fn publish(&self, permit: mpsc::Permit<'_, Envelope<P>>, envelope: Envelope<P>) {
+        let token = envelope.token;
+        let generation = envelope.connection_generation;
+        permit.send(envelope);
+        // A previously reserved permit can publish after the receiver has
+        // exited. Tokio need not drop that queued value while senders remain,
+        // so the publishing caller must resolve this final close race too.
+        let failure = if *self.inner.shared.shutdown.borrow() {
+            Some(SessionError::Closed)
+        } else if !self.inner.shared.connected.load(Ordering::Acquire)
+            || self
+                .inner
+                .shared
+                .connection_generation
+                .load(Ordering::Acquire)
+                != generation
+        {
+            Some(SessionError::Unavailable)
+        } else {
+            None
+        };
+        if let Some(error) = failure {
+            self.inner.shared.completions.complete(token, Err(error));
+        }
     }
 
     /// Submit one finite request pipeline without waiting for queue capacity.
@@ -374,6 +434,9 @@ impl<P: SessionProtocol> Node<P> {
         if requests.len() > MAX_IN_FLIGHT {
             return Err(SessionError::Busy);
         }
+        if *self.inner.shared.shutdown.borrow() {
+            return Err(SessionError::Closed);
+        }
         if !self.inner.shared.connected.load(Ordering::Acquire) {
             return Err(SessionError::Unavailable);
         }
@@ -400,6 +463,9 @@ impl<P: SessionProtocol> Node<P> {
             responses.push(ResponseReservation::new(future));
         }
 
+        if *self.inner.shared.shutdown.borrow() {
+            return Err(SessionError::Closed);
+        }
         if !self.inner.shared.connected.load(Ordering::Acquire)
             || self
                 .inner
@@ -418,12 +484,16 @@ impl<P: SessionProtocol> Node<P> {
                 .as_ref()
                 .expect("response reservation is present")
                 .request_token();
-            permit.send(Envelope {
-                token,
-                connection_generation,
-                request,
-                capture_timing,
-            });
+            self.publish(
+                permit,
+                Envelope {
+                    token,
+                    connection_generation,
+                    request: Some(request),
+                    capture_timing,
+                    cancellation: Some(self.inner.shared.completions.clone()),
+                },
+            );
             published.push(response.publish());
         }
         Ok(published)
@@ -431,7 +501,22 @@ impl<P: SessionProtocol> Node<P> {
 
     #[inline]
     pub fn is_connected(&self) -> bool {
-        self.inner.shared.connected.load(Ordering::Acquire)
+        self.inner.shared.connected.load(Ordering::Acquire) && !*self.inner.shared.shutdown.borrow()
+    }
+
+    /// Close this physical node for every clone and cancel ongoing setup or I/O.
+    /// Already admitted requests fail with `SessionError::Closed`. This method
+    /// initiates closure synchronously; use `closed` to await resource release.
+    pub fn close(&self) {
+        self.inner.shared.connected.store(false, Ordering::Release);
+        self.inner.shared.shutdown.send_replace(true);
+    }
+
+    /// Wait until the connection driver exits and releases its TCP stream.
+    /// This does not itself initiate closure and is safe before or after close.
+    pub async fn closed(&self) {
+        let mut finished = self.inner.shared.finished.subscribe();
+        let _ = finished.wait_for(|done| *done).await;
     }
 
     #[inline]
@@ -479,11 +564,23 @@ impl<K: ?Sized, P: SessionProtocol> RequestTarget<K> for Node<P> {
     }
 }
 
-struct Envelope<R> {
+struct Envelope<P: SessionProtocol> {
     token: RequestToken,
     connection_generation: u64,
-    request: R,
+    request: Option<P::Request>,
     capture_timing: bool,
+    cancellation: Option<Arc<CompletionTable<ResponseResult<P>>>>,
+}
+
+impl<P: SessionProtocol> Drop for Envelope<P> {
+    fn drop(&mut self) {
+        // A close can win after a caller reserves a queue permit but before
+        // it publishes the envelope. Dropping the closed receiver must also
+        // complete such late publications rather than leave futures hanging.
+        if let Some(table) = &self.cancellation {
+            table.complete(self.token, Err(SessionError::Closed));
+        }
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -573,520 +670,10 @@ impl<F: AsRef<[u8]>> WriteQueue<F> {
     }
 }
 
-struct ConnectionDriver<P: SessionProtocol> {
-    endpoint: std::net::SocketAddr,
-    protocol: P,
-    options: NodeOptions,
-    requests: mpsc::Receiver<Envelope<P::Request>>,
-    shared: Arc<Shared<P>>,
-    observer: Option<Arc<dyn NodeConnectionObserver>>,
-    read_buffer: RxBuffer,
-    writes: WriteQueue<P::Frame>,
-    batch: VecDeque<Envelope<P::Request>>,
-}
-
-impl<P: SessionProtocol> ConnectionDriver<P> {
-    fn new(
-        endpoint: std::net::SocketAddr,
-        protocol: P,
-        options: NodeOptions,
-        requests: mpsc::Receiver<Envelope<P::Request>>,
-        shared: Arc<Shared<P>>,
-        observer: Option<Arc<dyn NodeConnectionObserver>>,
-    ) -> Self {
-        Self {
-            endpoint,
-            protocol,
-            options,
-            requests,
-            shared,
-            observer,
-            read_buffer: RxBuffer::new(
-                options.read_buffer_capacity,
-                options.max_read_buffer_capacity,
-            ),
-            writes: WriteQueue::new(),
-            batch: VecDeque::new(),
-        }
-    }
-
-    async fn run(mut self) {
-        let mut reconnect_delay = self.options.reconnect_delay;
-        loop {
-            let mut stream = match Self::connect(self.endpoint, self.options).await {
-                Ok(stream) => stream,
-                Err(error) => {
-                    tracing::debug!(endpoint = %self.endpoint, %error, "session connect failed");
-                    if !self.wait_disconnected(reconnect_delay).await {
-                        return;
-                    }
-                    reconnect_delay = next_delay(reconnect_delay, self.options.max_reconnect_delay);
-                    continue;
-                }
-            };
-
-            self.protocol.reset();
-            self.read_buffer.reset();
-            if let Err(error) = self.handshake(&mut stream).await {
-                self.log_establish_error(&error);
-                let _ = stream.shutdown().await;
-                if !self.wait_disconnected(reconnect_delay).await {
-                    return;
-                }
-                reconnect_delay = next_delay(reconnect_delay, self.options.max_reconnect_delay);
-                continue;
-            }
-
-            reconnect_delay = self.options.reconnect_delay;
-            self.shared
-                .connection_generation
-                .fetch_add(1, Ordering::AcqRel);
-            self.shared
-                .successful_connections
-                .fetch_add(1, Ordering::Relaxed);
-            self.shared.connected.store(true, Ordering::Release);
-            if let Some(observer) = &self.observer {
-                observer.on_connection_state_change(true);
-            }
-
-            let mut pending = VecDeque::with_capacity(MAX_IN_FLIGHT);
-            let result = self.drive(&mut stream, &mut pending).await;
-            self.shared.connected.store(false, Ordering::Release);
-            if let Some(observer) = &self.observer {
-                observer.on_connection_state_change(false);
-            }
-
-            let closed = matches!(result, DriveError::Closed);
-            let error = match result {
-                DriveError::Io(error) => SessionError::Io(Arc::new(error)),
-                DriveError::Protocol(error) => SessionError::Protocol(Arc::new(error)),
-                DriveError::Timeout => SessionError::Timeout {
-                    timeout: self.options.request_timeout,
-                },
-                DriveError::Closed => SessionError::Closed,
-                DriveError::UnexpectedResponse => SessionError::UnexpectedResponse,
-            };
-
-            self.fail_pending(&mut pending, error.clone());
-            self.writes.clear();
-            self.fail_queued(error);
-            let _ = stream.shutdown().await;
-
-            if closed && self.requests.is_closed() {
-                return;
-            }
-            self.shared.disconnects.fetch_add(1, Ordering::Relaxed);
-            if !self.wait_disconnected(reconnect_delay).await {
-                return;
-            }
-        }
-    }
-
-    async fn connect(
-        endpoint: std::net::SocketAddr,
-        options: NodeOptions,
-    ) -> std::io::Result<TcpStream> {
-        let stream = time::timeout(options.connect_timeout, TcpStream::connect(endpoint))
-            .await
-            .map_err(|_| {
-                std::io::Error::new(std::io::ErrorKind::TimedOut, "TCP connect timed out")
-            })??;
-        stream.set_nodelay(options.tcp_nodelay)?;
-        Ok(stream)
-    }
-
-    async fn handshake(
-        &mut self,
-        stream: &mut TcpStream,
-    ) -> std::result::Result<(), DriveError<P::Error>> {
-        let mut write_buffer = BytesMut::new();
-        let mut status = self
-            .protocol
-            .begin_handshake(&mut write_buffer)
-            .map_err(DriveError::Protocol)?;
-        if status == HandshakeStatus::Ready && write_buffer.is_empty() {
-            return Ok(());
-        }
-
-        let mut read_buffer = BytesMut::new();
-        let (mut reader, mut writer) = stream.split();
-        let timeout = time::sleep(self.options.connect_timeout);
-        tokio::pin!(timeout);
-        loop {
-            if status == HandshakeStatus::Ready && write_buffer.is_empty() {
-                return Ok(());
-            }
-
-            tokio::select! {
-                biased;
-
-                _ = &mut timeout => return Err(DriveError::Timeout),
-
-                read = reader.read_buf(&mut read_buffer), if status == HandshakeStatus::Pending => {
-                    match read {
-                        Ok(0) => return Err(DriveError::Io(std::io::Error::from(std::io::ErrorKind::UnexpectedEof))),
-                        Ok(_) => {
-                            status = self
-                                .protocol
-                                .decode_handshake(&mut read_buffer, &mut write_buffer)
-                                .map_err(DriveError::Protocol)?;
-                        }
-                        Err(error) => return Err(DriveError::Io(error)),
-                    }
-                }
-
-                write = writer.write(&write_buffer), if !write_buffer.is_empty() => {
-                    match write {
-                        Ok(0) => return Err(DriveError::Io(std::io::Error::from(std::io::ErrorKind::WriteZero))),
-                        Ok(length) => write_buffer.advance(length),
-                        Err(error) => return Err(DriveError::Io(error)),
-                    }
-                }
-            }
-        }
-    }
-
-    fn log_establish_error(&self, error: &DriveError<P::Error>) {
-        match error {
-            DriveError::Io(error) => {
-                tracing::debug!(endpoint = %self.endpoint, %error, "session handshake I/O failed");
-            }
-            DriveError::Protocol(error) => {
-                tracing::debug!(endpoint = %self.endpoint, %error, "session handshake protocol failed");
-            }
-            DriveError::Timeout => {
-                tracing::debug!(endpoint = %self.endpoint, "session handshake timed out");
-            }
-            DriveError::Closed | DriveError::UnexpectedResponse => {
-                unreachable!("handshake cannot produce a request-stream state error");
-            }
-        }
-    }
-
-    async fn drive(
-        &mut self,
-        stream: &mut TcpStream,
-        pending: &mut VecDeque<Pending>,
-    ) -> DriveError<P::Error> {
-        let (mut reader, mut writer) = stream.split();
-        let timeout = time::sleep_until(far_future());
-        tokio::pin!(timeout);
-        let first_maintenance = Instant::now() + maintenance_jitter(self.endpoint);
-        let mut maintenance = time::interval_at(first_maintenance, RX_MAINTENANCE_INTERVAL);
-        maintenance.set_missed_tick_behavior(MissedTickBehavior::Skip);
-
-        loop {
-            if let Some(deadline) = pending.front().map(|pending| pending.deadline)
-                && timeout.deadline() != deadline
-            {
-                timeout.as_mut().reset(deadline);
-            }
-
-            tokio::select! {
-                biased;
-
-                _ = &mut timeout, if !pending.is_empty() => {
-                    return DriveError::Timeout;
-                }
-
-                read = read_socket(&mut reader, &mut self.read_buffer, !pending.is_empty()) => {
-                    match read {
-                        Ok(SocketRead::Response(outcome)) => {
-                            if let Err(error) = self.decode_responses(pending) {
-                                return error;
-                            }
-                            if self.read_buffer.is_full()
-                                && let Err(error) = self.read_buffer.reserve(1)
-                            {
-                                return DriveError::Io(invalid_data(error));
-                            }
-                            if outcome == DrainOutcome::Eof {
-                                return DriveError::Io(std::io::Error::from(std::io::ErrorKind::UnexpectedEof));
-                            }
-                        }
-                        Ok(SocketRead::IdleEof) => {
-                            return DriveError::Io(std::io::Error::from(std::io::ErrorKind::UnexpectedEof));
-                        }
-                        Ok(SocketRead::IdleData) => return DriveError::UnexpectedResponse,
-                        Err(error) => return DriveError::Io(error),
-                    }
-                }
-
-                write = poll_fn(|cx| self.writes.poll_write(cx, &mut writer)), if !self.writes.is_empty() => {
-                    match write {
-                        Ok(0) => return DriveError::Io(std::io::Error::from(std::io::ErrorKind::WriteZero)),
-                        Ok(_) => {}
-                        Err(error) => return DriveError::Io(error),
-                    }
-                }
-
-                request = self.requests.recv() => {
-                    let Some(request) = request else {
-                        return DriveError::Closed;
-                    };
-                    self.batch.push_back(request);
-                    while self.batch.len() < MAX_WRITE_VECTORS {
-                        match self.requests.try_recv() {
-                            Ok(request) => self.batch.push_back(request),
-                            Err(mpsc::error::TryRecvError::Empty) => break,
-                            Err(mpsc::error::TryRecvError::Disconnected) => break,
-                        }
-                    }
-                    self.encode_batch(pending);
-                }
-
-                _ = maintenance.tick() => {
-                    self.read_buffer.shrink();
-                }
-
-            }
-        }
-    }
-
-    fn encode_batch(&mut self, pending: &mut VecDeque<Pending>) {
-        while let Some(envelope) = self.batch.pop_front() {
-            if envelope.connection_generation
-                != self.shared.connection_generation.load(Ordering::Acquire)
-            {
-                self.shared
-                    .completions
-                    .complete(envelope.token, Err(SessionError::Unavailable));
-                continue;
-            }
-            match self.protocol.encode(envelope.request, envelope.token) {
-                Ok(frame) => {
-                    if !self.writes.push(frame) {
-                        self.shared
-                            .completions
-                            .complete(envelope.token, Err(SessionError::EmptyRequestFrame));
-                        continue;
-                    }
-                    if envelope.capture_timing {
-                        self.shared.completions.mark_sent(envelope.token);
-                    }
-                    pending.push_back(Pending {
-                        token: envelope.token,
-                        deadline: Instant::now() + self.options.request_timeout,
-                        capture_timing: envelope.capture_timing,
-                    });
-                }
-                Err(error) => {
-                    self.shared
-                        .completions
-                        .complete(envelope.token, Err(SessionError::Protocol(Arc::new(error))));
-                }
-            }
-        }
-    }
-
-    fn decode_responses(
-        &mut self,
-        pending: &mut VecDeque<Pending>,
-    ) -> std::result::Result<(), DriveError<P::Error>> {
-        loop {
-            let decoded = self
-                .protocol
-                .decode(&mut self.read_buffer)
-                .map_err(DriveError::Protocol)?;
-            let Some(decoded) = decoded else {
-                return Ok(());
-            };
-
-            match decoded.correlation {
-                Correlation::Fifo => {
-                    let Some(request) = pending.pop_front() else {
-                        return Err(DriveError::UnexpectedResponse);
-                    };
-                    if request.capture_timing {
-                        self.shared
-                            .completions
-                            .complete_timed(request.token, Ok(decoded.response));
-                    } else {
-                        self.shared
-                            .completions
-                            .complete(request.token, Ok(decoded.response));
-                    }
-                }
-                Correlation::Tagged(request_id) => {
-                    let request = pending
-                        .iter()
-                        .position(|pending| pending.token == request_id)
-                        .and_then(|index| pending.remove(index));
-                    // A false result is a timed-out, cancelled, duplicate, or
-                    // otherwise late response and is intentionally ignored.
-                    if request.is_some_and(|request| request.capture_timing) {
-                        self.shared
-                            .completions
-                            .complete_timed(request_id, Ok(decoded.response));
-                    } else {
-                        self.shared
-                            .completions
-                            .complete(request_id, Ok(decoded.response));
-                    }
-                }
-            }
-        }
-    }
-
-    fn fail_pending(&self, pending: &mut VecDeque<Pending>, error: SessionError<P::Error>) {
-        while let Some(request) = pending.pop_front() {
-            if request.capture_timing {
-                self.shared
-                    .completions
-                    .complete_timed(request.token, Err(error.clone()));
-            } else {
-                self.shared
-                    .completions
-                    .complete(request.token, Err(error.clone()));
-            }
-        }
-    }
-
-    fn fail_queued(&mut self, error: SessionError<P::Error>) {
-        while let Ok(request) = self.requests.try_recv() {
-            self.shared
-                .completions
-                .complete(request.token, Err(error.clone()));
-        }
-    }
-
-    async fn wait_disconnected(&mut self, delay: Duration) -> bool {
-        let sleep = time::sleep(delay);
-        tokio::pin!(sleep);
-        loop {
-            tokio::select! {
-                _ = &mut sleep => return true,
-                request = self.requests.recv() => match request {
-                    Some(request) => {
-                        self.shared
-                            .completions
-                            .complete(request.token, Err(SessionError::Unavailable));
-                    }
-                    None => return false,
-                }
-            }
-        }
-    }
-}
-
-fn far_future() -> Instant {
-    Instant::now() + Duration::from_secs(365 * 24 * 60 * 60)
-}
-
-/// Spread connection-local maintenance across one interval. This is computed
-/// once per connection and avoids a burst when DNS publishes many endpoints
-/// together.
-fn maintenance_jitter(endpoint: std::net::SocketAddr) -> Duration {
-    const FNV_OFFSET: u64 = 0xcbf2_9ce4_8422_2325;
-    const FNV_PRIME: u64 = 0x0000_0100_0000_01b3;
-
-    let mut hash = FNV_OFFSET;
-    let mut mix = |byte: u8| {
-        hash ^= u64::from(byte);
-        hash = hash.wrapping_mul(FNV_PRIME);
-    };
-    match endpoint.ip() {
-        std::net::IpAddr::V4(ip) => {
-            mix(4);
-            for byte in ip.octets() {
-                mix(byte);
-            }
-        }
-        std::net::IpAddr::V6(ip) => {
-            mix(6);
-            for byte in ip.octets() {
-                mix(byte);
-            }
-        }
-    }
-    for byte in endpoint.port().to_be_bytes() {
-        mix(byte);
-    }
-
-    let interval_millis = RX_MAINTENANCE_INTERVAL.as_millis() as u64;
-    Duration::from_millis(hash % interval_millis)
-}
-
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-enum DrainOutcome {
-    Drained,
-    Full,
-    Eof,
-}
-
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-enum SocketRead {
-    Response(DrainOutcome),
-    IdleEof,
-    IdleData,
-}
-
-async fn read_socket(
-    reader: &mut ReadHalf<'_>,
-    buffer: &mut RxBuffer,
-    response_pending: bool,
-) -> std::io::Result<SocketRead> {
-    if response_pending {
-        return drain_socket(reader, buffer).await.map(SocketRead::Response);
-    }
-
-    wait_idle_socket(reader).await
-}
-
-/// Keep an idle connection registered with the runtime reactor without
-/// allocating the protocol receive ring. FIN/RST wakes this future immediately;
-/// any payload is invalid because there is no request awaiting a response.
-async fn wait_idle_socket(reader: &ReadHalf<'_>) -> std::io::Result<SocketRead> {
-    let mut byte = [0_u8; 1];
-    loop {
-        reader.readable().await?;
-        match reader.try_read(&mut byte) {
-            Ok(0) => return Ok(SocketRead::IdleEof),
-            Ok(_) => return Ok(SocketRead::IdleData),
-            Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {}
-            Err(error) => return Err(error),
-        }
-    }
-}
-
-/// Wait for one readable event, then consume everything currently queued by
-/// the kernel. A full ring returns control to the protocol so a decoded length
-/// prefix can reserve the final frame size before reading resumes.
-async fn drain_socket(
-    reader: &mut ReadHalf<'_>,
-    buffer: &mut RxBuffer,
-) -> std::io::Result<DrainOutcome> {
-    buffer.prepare_read().map_err(invalid_data)?;
-    if buffer.remaining_mut() == 0 {
-        return Ok(DrainOutcome::Full);
-    }
-
-    let first = reader.read_buf(buffer).await?;
-    if first == 0 {
-        return Ok(DrainOutcome::Eof);
-    }
-    loop {
-        if buffer.remaining_mut() == 0 {
-            return Ok(DrainOutcome::Full);
-        }
-        match reader.try_read_buf(buffer) {
-            Ok(0) => return Ok(DrainOutcome::Eof),
-            Ok(_) => {}
-            Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
-                return Ok(DrainOutcome::Drained);
-            }
-            Err(error) => return Err(error),
-        }
-    }
-}
-
-fn invalid_data(error: impl std::error::Error + Send + Sync + 'static) -> std::io::Error {
-    std::io::Error::new(std::io::ErrorKind::InvalidData, error)
-}
-
-fn next_delay(current: Duration, maximum: Duration) -> Duration {
-    current.saturating_mul(2).min(maximum)
-}
+mod driver;
+use driver::ConnectionDriver;
+#[cfg(test)]
+use driver::maintenance_jitter;
 
 #[cfg(test)]
 mod tests {
@@ -1101,6 +688,84 @@ mod tests {
     use super::{
         MAX_WRITE_VECTORS, NodeOptions, RX_MAINTENANCE_INTERVAL, WriteQueue, maintenance_jitter,
     };
+
+    struct IdleCodec;
+
+    impl crate::SessionProtocol for IdleCodec {
+        type Request = u8;
+        type Frame = [u8; 1];
+        type Response = u8;
+        type Error = std::convert::Infallible;
+
+        fn encode(&mut self, request: u8, _: crate::RequestToken) -> Result<[u8; 1], Self::Error> {
+            Ok([request])
+        }
+
+        fn decode(
+            &mut self,
+            _: &mut crate::RxBuffer,
+        ) -> Result<Option<crate::DecodedResponse<u8>>, Self::Error> {
+            Ok(None)
+        }
+    }
+
+    #[tokio::test]
+    async fn a_late_ready_flag_cannot_reopen_closed_admission() {
+        use std::sync::atomic::Ordering;
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let node = super::Node::new(
+            listener.local_addr().unwrap(),
+            IdleCodec,
+            NodeOptions::default(),
+        )
+        .unwrap();
+        node.inner.shared.connected.store(true, Ordering::Release);
+        let result = node.request_with(|| {
+            node.close();
+            // Model a handshake completion racing after close's ready reset.
+            node.inner.shared.connected.store(true, Ordering::Release);
+            1
+        });
+        assert!(matches!(result, Err(crate::SessionError::Closed)));
+        assert!(!node.is_connected());
+        assert_eq!(node.stats().active_requests, 0);
+        assert!(matches!(
+            node.request_with(|| panic!("closed admission must not run a builder")),
+            Err(crate::SessionError::Closed)
+        ));
+        assert!(matches!(
+            node.request_batch(vec![1, 2]),
+            Err(crate::SessionError::Closed)
+        ));
+        node.closed().await;
+    }
+
+    #[tokio::test]
+    async fn a_reserved_queue_permit_published_after_close_completes_its_future() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let node = super::Node::new(
+            listener.local_addr().unwrap(),
+            IdleCodec,
+            NodeOptions::default(),
+        )
+        .unwrap();
+        let permit = node.inner.requests.try_reserve().unwrap();
+        let (token, response) = node.inner.shared.completions.reserve().unwrap();
+        node.close();
+        node.closed().await;
+        node.publish(
+            permit,
+            super::Envelope {
+                token,
+                connection_generation: 0,
+                request: Some(1),
+                capture_timing: false,
+                cancellation: Some(node.inner.shared.completions.clone()),
+            },
+        );
+        assert!(matches!(response.await, Err(crate::SessionError::Closed)));
+        assert_eq!(node.stats().active_requests, 0);
+    }
 
     #[derive(Default)]
     struct CountingWriter {

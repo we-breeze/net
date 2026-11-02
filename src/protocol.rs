@@ -2,7 +2,7 @@ use std::error::Error;
 
 use bytes::BytesMut;
 
-use crate::{RequestToken, RxBuffer};
+use crate::{RequestToken, RxBuffer, SessionError};
 
 /// Progress of protocol setup on a newly established TCP connection.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -61,6 +61,27 @@ pub trait SessionProtocol: Send + 'static {
 
     /// Reset connection-local codec state before a newly connected stream is used.
     fn reset(&mut self) {}
+
+    /// Permit native input when no command response is pending.
+    ///
+    /// A dedicated subscription codec may consume pushes inside `decode` and
+    /// return `Ok(None)` without completing a request. Ordinary FIFO protocols
+    /// retain strict rejection of unsolicited bytes by default.
+    fn accepts_unsolicited(&self) -> bool {
+        false
+    }
+
+    /// Whether to reconnect after an I/O, setup, timeout or protocol failure.
+    /// Subscription protocols can return false when reconnecting would hide
+    /// messages lost during a disconnection. Explicit closure never reconnects.
+    fn reconnect_after_disconnect(&self) -> bool {
+        true
+    }
+
+    /// Observe a failed connection attempt or an established connection ending.
+    /// This runs before reconnecting or terminating and must complete quickly.
+    /// Explicit closure is reported as `SessionError::Closed`.
+    fn disconnected(&mut self, _error: &SessionError<Self::Error>) {}
 
     /// Begin protocol setup for a newly connected stream.
     ///

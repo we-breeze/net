@@ -67,6 +67,22 @@ brz_net::init_global_request_arena(32 * 1024 * 1024)?; // 总计 64 MiB
 - Redis AUTH 等连接级初始化由 `begin_handshake`/`decode_handshake` 完成。握手成功
   前 `Node` 不对调用方标记为 available；重连后会重新握手。
 
+订阅等原生输入协议可以覆盖 `SessionProtocol::accepts_unsolicited` 返回 `true`，
+让连接在没有 pending 请求时也读取和解码数据。codec 可以将推送投递给自己的有界
+消费者并返回 `Ok(None)`；只有真正的命令确认才返回 FIFO/tagged response，因此
+推送不占用 response slot。默认协议仍严格拒绝没有 pending 请求的输入。
+
+`SessionProtocol::disconnected(&SessionError<Self::Error>)` 在连接、握手或已建立
+会话失败时接收实际原因，也会收到显式关闭的 `SessionError::Closed`。不能无损重连
+的协议可将 `reconnect_after_disconnect` 设为 `false`，首次失败后即终止该 Node；
+普通协议默认保留重连行为。订阅确认应作为正常命令完成，再由同一 codec 继续消费
+后续推送，避免把确认与首条消息同包的情况误判成两个独立连接阶段。
+
+`Node::close()` 同步发起所有 clone 共用的关闭，取消连接建立、握手、活动 I/O
+以及重连等待；已接纳的请求以 `SessionError::Closed` 结束。`Node::closed().await`
+等待 driver 退出并释放 TCP 资源，调用它本身不会发起关闭。最后一个 Node handle
+被丢弃时也会发起关闭，持续到达的原生输入不能阻止资源释放。
+
 ## 动态接收 Ring Buffer
 
 每个物理连接惰性创建一个默认 2 KiB 的 `RxBuffer`，最大默认 64 MiB。socket
